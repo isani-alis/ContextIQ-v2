@@ -4,7 +4,11 @@ __pycache__/
 .env
 data/uploads/
 data/index/
+data/chromadb/
+data/bm25.pkl
 frontend/node_modules/
 frontend/dist/
 *.log
 .DS_Store
+.playwright-mcp/
+

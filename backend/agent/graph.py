@@ -2,75 +2,110 @@ from __future__ import annotations
 
 from typing import AsyncIterator, List, TypedDict
 
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_ollama import ChatOllama
-from langchain_core.messages import HumanMessage, AIMessage, SystemMessage
-from langgraph.graph import StateGraph, END
+from langgraph.graph import END, StateGraph
 
-from backend.retrieval.vector_store import VectorStore
-from backend.retrieval.reranker import rerank, is_confident
 from backend.ingestion.parser import Chunk
+from backend.retrieval.reranker import is_confident, rerank
+from backend.retrieval.vector_store import VectorStore
+
+# Approximate chars per token for budget estimation (conservative)
+_CHARS_PER_TOKEN = 4
+# Target context tokens — leaves room for history + answer in an 8K window
+_CONTEXT_TOKEN_BUDGET = 2800
+
 
 # ------------------------------------------------------------------
 # State
 # ------------------------------------------------------------------
 
+
 class AgentState(TypedDict):
     query: str
-    condensed_query: str            # rewritten query factoring in history
-    history: List[dict]             # [{role, content}] — full conversation
-    candidates: List[tuple]         # [(Chunk, float)]
-    reranked: List[tuple]           # [(Chunk, float)]
+    condensed_query: str       # rewritten query factoring in history
+    expanded_queries: List[str]  # multi-query variants for better recall
+    history: List[dict]        # [{role, content}]
+    candidates: List[tuple]    # [(Chunk, float)]
+    reranked: List[tuple]      # [(Chunk, float)]
     confident: bool
     answer: str
-    citations: List[dict]           # [{source, page, chunk_type, score}]
-    context: str                    # built context string, reused for streaming
+    citations: List[dict]      # [{source, page, chunk_type, score, text, rank}]
+    context: str               # packed context string for the LLM
 
 
 # ------------------------------------------------------------------
 # Node: condense query using conversation history
 # ------------------------------------------------------------------
 
+
 def condense_node(state: AgentState, llm: ChatOllama) -> AgentState:
-    """
-    If there is prior history, rewrite the current question to be
-    self-contained so retrieval doesn't depend on pronouns like
-    'he', 'it', 'they', 'the previous one', etc.
-    """
     history = state["history"]
     if not history:
         return {**state, "condensed_query": state["query"]}
 
-    # Build a short conversation summary for the rewrite prompt
     turns = []
     for msg in history[-6:]:
         role = "User" if msg["role"] == "user" else "Assistant"
         turns.append(f"{role}: {msg['content'][:200]}")
-    history_text = "\n".join(turns)
 
     messages = [
         SystemMessage(content=(
-            "Given the conversation history below and a follow-up question, "
-            "rewrite the follow-up question to be fully self-contained "
-            "so it can be understood without the history. "
-            "Output ONLY the rewritten question, nothing else."
+            "Given the conversation history and a follow-up question, "
+            "rewrite the follow-up to be fully self-contained without any pronouns "
+            "or references that need prior context. "
+            "Output ONLY the rewritten question."
         )),
         HumanMessage(content=(
-            f"Conversation history:\n{history_text}\n\n"
-            f"Follow-up question: {state['query']}\n\n"
-            f"Rewritten question:"
+            f"History:\n{chr(10).join(turns)}\n\n"
+            f"Follow-up: {state['query']}\n\nRewritten:"
         )),
     ]
-    response = llm.invoke(messages)
-    condensed = response.content.strip().strip('"')
+    condensed = llm.invoke(messages).content.strip().strip('"')
     return {**state, "condensed_query": condensed}
 
 
 # ------------------------------------------------------------------
-# Node: retrieve using condensed query
+# Node: expand query into multiple variants (improves recall)
 # ------------------------------------------------------------------
 
+
+def expand_query_node(state: AgentState, llm: ChatOllama) -> AgentState:
+    q = state["condensed_query"]
+    words = q.split()
+    # Only expand for sufficiently detailed queries; short ones stay as-is
+    if len(words) < 5:
+        return {**state, "expanded_queries": [q]}
+
+    messages = [
+        SystemMessage(content=(
+            "Generate 2 alternative phrasings of the following question "
+            "that would help retrieve relevant document passages. "
+            "Each phrasing should be on its own line. "
+            "Output ONLY the 2 phrasings, nothing else."
+        )),
+        HumanMessage(content=q),
+    ]
+    raw = llm.invoke(messages).content.strip()
+    variants = [line.strip().lstrip("-• ") for line in raw.splitlines() if line.strip()][:2]
+    expanded = [q] + variants
+    return {**state, "expanded_queries": expanded}
+
+
+# ------------------------------------------------------------------
+# Node: multi-query retrieval (deduplicated)
+# ------------------------------------------------------------------
+
+
 def retrieve_node(state: AgentState, store: VectorStore) -> AgentState:
-    candidates = store.hybrid_search(state["condensed_query"], top_k=15)
+    seen: dict[int, tuple] = {}
+    for q in state["expanded_queries"]:
+        for chunk, score in store.hybrid_search(q, top_k=12):
+            cid = chunk.chunk_id
+            if cid not in seen or score > seen[cid][1]:
+                seen[cid] = (chunk, score)
+    # Return top-20 candidates by fused score
+    candidates = sorted(seen.values(), key=lambda x: x[1], reverse=True)[:20]
     return {**state, "candidates": candidates}
 
 
@@ -78,33 +113,41 @@ def retrieve_node(state: AgentState, store: VectorStore) -> AgentState:
 # Node: rerank
 # ------------------------------------------------------------------
 
+
 def rerank_node(state: AgentState) -> AgentState:
-    reranked = rerank(state["condensed_query"], state["candidates"], top_k=5)
+    reranked = rerank(state["condensed_query"], state["candidates"], top_k=6)
     confident = is_confident(reranked)
     return {**state, "reranked": reranked, "confident": confident}
 
 
 # ------------------------------------------------------------------
-# Node: build context + citations (no LLM call — used by both
-#       blocking synthesise and streaming endpoints)
+# Node: build context (token-budget-aware packing)
 # ------------------------------------------------------------------
+
 
 def prepare_context_node(state: AgentState) -> AgentState:
     if not state["confident"]:
         return {**state, "context": "", "citations": []}
 
-    context_parts = []
-    citations = []
+    context_parts: List[str] = []
+    citations: List[dict] = []
+    budget = _CONTEXT_TOKEN_BUDGET * _CHARS_PER_TOKEN
+
     for rank, (chunk, score) in enumerate(state["reranked"]):
         page_label = f"page {chunk.page + 1}" if chunk.page >= 0 else "table"
-        context_parts.append(
-            f"[{rank + 1}] ({chunk.source}, {page_label})\n{chunk.text}"
-        )
+        snippet = f"[{rank + 1}] ({chunk.source}, {page_label})\n{chunk.text}"
+
+        if len("\n\n".join(context_parts + [snippet])) > budget:
+            break  # stop packing once token budget is exhausted
+
+        context_parts.append(snippet)
         citations.append({
             "source": chunk.source,
             "page": chunk.page + 1 if chunk.page >= 0 else None,
             "chunk_type": chunk.chunk_type,
             "score": round(score, 4),
+            "text": chunk.text,
+            "rank": rank + 1,
         })
 
     return {**state, "context": "\n\n".join(context_parts), "citations": citations}
@@ -114,15 +157,14 @@ def prepare_context_node(state: AgentState) -> AgentState:
 # Node: synthesise (blocking — used by /query)
 # ------------------------------------------------------------------
 
+
 def synthesise_node(state: AgentState, llm: ChatOllama) -> AgentState:
     if not state["confident"]:
         return {
             **state,
             "answer": "I don't have enough context in the uploaded documents to answer this question confidently.",
         }
-
-    messages = _build_messages(state)
-    response = llm.invoke(messages)
+    response = llm.invoke(_build_messages(state))
     return {**state, "answer": response.content}
 
 
@@ -130,14 +172,12 @@ def synthesise_node(state: AgentState, llm: ChatOllama) -> AgentState:
 # Streaming synthesise — called directly from API, not a graph node
 # ------------------------------------------------------------------
 
+
 async def stream_answer(state: AgentState, llm: ChatOllama) -> AsyncIterator[str]:
-    """Async generator that yields LLM tokens one by one."""
     if not state["confident"]:
         yield "I don't have enough context in the uploaded documents to answer this question confidently."
         return
-
-    messages = _build_messages(state)
-    async for chunk in llm.astream(messages):
+    async for chunk in llm.astream(_build_messages(state)):
         if chunk.content:
             yield chunk.content
 
@@ -146,22 +186,20 @@ async def stream_answer(state: AgentState, llm: ChatOllama) -> AsyncIterator[str
 # Shared: build LangChain message list
 # ------------------------------------------------------------------
 
+
 def _build_messages(state: AgentState) -> list:
     messages = [
         SystemMessage(content=(
             "You are ContextIQ, an enterprise document assistant. "
-            "Answer the user's question using ONLY the provided context. "
-            "Reference sources by their bracketed number [1], [2], etc. "
-            "If the context doesn't contain the answer, say so explicitly. "
-            "Be concise and precise."
+            "Answer the user's question using ONLY the provided context snippets. "
+            "Cite sources by their bracketed number [1], [2], etc. "
+            "If the context does not contain the answer, say so explicitly. "
+            "Be concise, accurate, and do not speculate beyond what the documents say."
         ))
     ]
-    # Inject last 3 turns of conversation for multi-turn awareness
     for msg in state["history"][-6:]:
-        if msg["role"] == "user":
-            messages.append(HumanMessage(content=msg["content"]))
-        else:
-            messages.append(AIMessage(content=msg["content"]))
+        cls = HumanMessage if msg["role"] == "user" else AIMessage
+        messages.append(cls(content=msg["content"]))
 
     messages.append(HumanMessage(content=(
         f"Context:\n{state['context']}\n\nQuestion: {state['query']}"
@@ -170,45 +208,37 @@ def _build_messages(state: AgentState) -> list:
 
 
 # ------------------------------------------------------------------
-# Graph builder
+# Graph builders
 # ------------------------------------------------------------------
 
-def build_graph(store: VectorStore, llm: ChatOllama) -> StateGraph:
-    graph = StateGraph(AgentState)
 
+def _base_nodes(graph: StateGraph, store: VectorStore, llm: ChatOllama) -> None:
     graph.add_node("condense",         lambda s: condense_node(s, llm))
+    graph.add_node("expand_query",     lambda s: expand_query_node(s, llm))
     graph.add_node("retrieve",         lambda s: retrieve_node(s, store))
     graph.add_node("rerank",           rerank_node)
     graph.add_node("prepare_context",  prepare_context_node)
-    graph.add_node("synthesise",       lambda s: synthesise_node(s, llm))
 
     graph.set_entry_point("condense")
-    graph.add_edge("condense",        "retrieve")
+    graph.add_edge("condense",        "expand_query")
+    graph.add_edge("expand_query",    "retrieve")
     graph.add_edge("retrieve",        "rerank")
     graph.add_edge("rerank",          "prepare_context")
-    graph.add_edge("prepare_context", "synthesise")
-    graph.add_edge("synthesise",      END)
 
+
+def build_graph(store: VectorStore, llm: ChatOllama) -> StateGraph:
+    graph = StateGraph(AgentState)
+    _base_nodes(graph, store, llm)
+    graph.add_node("synthesise", lambda s: synthesise_node(s, llm))
+    graph.add_edge("prepare_context", "synthesise")
+    graph.add_edge("synthesise", END)
     return graph.compile()
 
 
-# ------------------------------------------------------------------
-# Partial graph — runs up to prepare_context, returns state
-# Used by the streaming endpoint to get citations before streaming
-# ------------------------------------------------------------------
-
 def build_retrieval_graph(store: VectorStore, llm: ChatOllama) -> StateGraph:
+    """Runs condense → expand → retrieve → rerank → prepare_context, then stops.
+    Used by the streaming endpoint to get citations before streaming tokens."""
     graph = StateGraph(AgentState)
-
-    graph.add_node("condense",        lambda s: condense_node(s, llm))
-    graph.add_node("retrieve",        lambda s: retrieve_node(s, store))
-    graph.add_node("rerank",          rerank_node)
-    graph.add_node("prepare_context", prepare_context_node)
-
-    graph.set_entry_point("condense")
-    graph.add_edge("condense",        "retrieve")
-    graph.add_edge("retrieve",        "rerank")
-    graph.add_edge("rerank",          "prepare_context")
+    _base_nodes(graph, store, llm)
     graph.add_edge("prepare_context", END)
-
     return graph.compile()

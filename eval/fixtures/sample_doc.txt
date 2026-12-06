@@ -1,0 +1,34 @@
+ContextIQ Product Documentation
+
+Overview
+ContextIQ is an enterprise document intelligence platform that enables teams to query large document repositories using natural language. It provides cited answers with exact source references so users always know where information came from.
+
+Supported File Formats
+ContextIQ supports the following file types: PDF, DOCX, TXT, Markdown (MD), CSV, XLSX, and PPTX. Each format is processed by a dedicated parser that extracts both prose text and structured table data.
+
+Retrieval Architecture
+The system uses a hybrid retrieval approach that combines two methods. First, dense vector search uses the all-MiniLM-L6-v2 sentence transformer model to embed documents and queries into a 384-dimensional semantic space. Second, sparse BM25 keyword search captures exact term matches. Retrieved candidates are then reranked using a cross-encoder model (ms-marco-MiniLM-L-6-v2) for improved precision.
+
+Vector Database
+Documents are stored in ChromaDB, a local persistent vector database backed by SQLite. This enables incremental document addition without rebuilding the entire index. The ChromaDB collection uses cosine distance for semantic similarity scoring.
+
+Multi-Query Expansion
+To improve retrieval recall, ContextIQ expands each user query into up to three alternative phrasings before searching. The results from all variants are merged, deduplicated, and reranked to surface the most relevant passages.
+
+Context Window Management
+Retrieved passages are packed into the LLM context window using a token-budget-aware algorithm. The budget is set to approximately 2800 tokens, leaving room for conversation history and the generated answer. Passages are added in order of relevance score until the budget is exhausted.
+
+Language Model Configuration
+By default, ContextIQ uses the llama3.2 model via Ollama for fully local inference with no data leaving the user's machine. The system can also be configured with an OpenAI API key to use cloud-hosted models.
+
+Evaluation Metrics
+The system is evaluated using RAGAS metrics: Faithfulness measures whether the answer is grounded in retrieved context. Answer Relevancy measures whether the answer addresses the question. Context Precision measures whether retrieved chunks are relevant. Context Recall measures whether the retrieval found the needed information. Target scores are above 0.6 for all four metrics.
+
+User Interface
+The frontend is a React application built with Vite. It features a two-page workflow. The first page is an upload page where users drag and drop documents for indexing. The second page is a chat page where users query the indexed documents and receive streamed responses with citations.
+
+Session Management
+Conversation history is kept in memory per session. The last ten turns of history are used to condense follow-up questions, so users can ask natural follow-up questions without repeating context. Sessions can be cleared via the Clear Chat button.
+
+Performance Characteristics
+Indexing a ten-page PDF typically takes under five seconds. Query response time is two to five seconds depending on retrieval complexity and LLM speed. The system supports collections of up to several thousand document pages in a single session.
